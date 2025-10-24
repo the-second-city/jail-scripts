@@ -5,26 +5,84 @@
 # - Then enables HTTPS server blocks and reloads nginx.
 # - Installs a cron-driven renewal script inside the jail.
 #
-# Usage: setup-nginx-jail.sh <jail_name> <jail_ip> <domain1> [domain2] ...
-# Example: setup-nginx-jail.sh webserver 10.1.1.6 foo.com bar.com
+# Usage: setup-nginx-jail.sh <jail_name> <jail_ip> [--staging] [--static domain1 domain2] [--proxy domain:backend ...]
+# Example: setup-nginx-jail.sh webserver 10.1.1.6 --static foo.com bar.com --proxy ci.example.com:10.1.1.2:8010
+# Example (staging): setup-nginx-jail.sh webserver 10.1.1.6 --staging --proxy ci.tiltowait.dev:10.1.1.2:8010
 
 # Exit if any command fails
 # Exit if try to use an unset var
 set -eu
 
 if [ $# -lt 3 ]; then
-  echo "Usage: $0 <jail_name> <jail_ip> <domain1> [domain2] ..."
+  echo "Usage: $0 <jail_name> <jail_ip> [--staging] [--static domain1 ...] [--proxy domain:backend ...]"
   exit 1
 fi
 
 JAIL_NAME="$1"
 JAIL_IP="$2"
 shift 2
-DOMAINS="$@"
+
+# Parse --static, --proxy, and --staging arguments
+STATIC_DOMAINS=""
+PROXY_DOMAINS=""
+PROXY_BACKENDS=""
+ALL_DOMAINS=""
+USE_STAGING=0
+
+MODE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --staging)
+      USE_STAGING=1
+      shift
+      ;;
+    --static)
+      MODE="static"
+      shift
+      ;;
+    --proxy)
+      MODE="proxy"
+      shift
+      ;;
+    *)
+      if [ "$MODE" = "static" ]; then
+        STATIC_DOMAINS="$STATIC_DOMAINS $1"
+        ALL_DOMAINS="$ALL_DOMAINS $1"
+      elif [ "$MODE" = "proxy" ]; then
+        # Extract domain and backend from domain:backend
+        DOMAIN="${1%%:*}"
+        BACKEND="${1#*:}"
+        PROXY_DOMAINS="$PROXY_DOMAINS $DOMAIN"
+        PROXY_BACKENDS="$PROXY_BACKENDS $DOMAIN=$BACKEND"
+        ALL_DOMAINS="$ALL_DOMAINS $DOMAIN"
+      else
+        echo "Error: Domain '$1' specified without --static or --proxy flag" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$ALL_DOMAINS" ]; then
+  echo "Error: No domains specified" >&2
+  exit 1
+fi
+
+DOMAINS="$ALL_DOMAINS"
 
 EMAIL="admin@tiltowait.dev"
 ACME_WEBROOT="/usr/local/www"
 LEGO_PATH="/var/db/lego"
+
+# Set ACME server (production or staging)
+if [ "$USE_STAGING" -eq 1 ]; then
+  LEGO_SERVER="https://acme-staging-v02.api.letsencrypt.org/directory"
+  echo "*** STAGING MODE: Using Let's Encrypt staging environment ***"
+  echo "*** Certificates will NOT be trusted by browsers ***"
+else
+  LEGO_SERVER=""  # Empty means production (lego default)
+fi
 NGINX_CONF_DIR="/usr/local/etc/nginx"
 SITES_AVAILABLE="$NGINX_CONF_DIR/sites-available"
 SITES_ENABLED="$NGINX_CONF_DIR/sites-enabled"
@@ -36,18 +94,26 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Creating jail $JAIL_NAME..."
-sudo bastille create "$JAIL_NAME" 14.3-RELEASE "$JAIL_IP" bastille0
-sudo bastille pkg "$JAIL_NAME" install -y nginx lego
+if [ ! -d "/usr/local/bastille/jails/storage" ]; then
+  echo "ERROR! You must create the storage jail first!"
+  exit 1
+fi
 
-echo "Preparing filesystem..."
-sudo bastille cmd "$JAIL_NAME" mkdir -p "$SITES_AVAILABLE" "$SITES_ENABLED" /var/log/nginx "$ACME_WEBROOT/.well-known/acme-challenge"
-sudo bastille cmd "$JAIL_NAME" chown -R www:www "$ACME_WEBROOT"
-sudo bastille cmd "$JAIL_NAME" chmod -R 755 "$ACME_WEBROOT"
+# Check if jail already exists
+if [ ! -d "/usr/local/bastille/jails/$JAIL_NAME" ]; then
+  echo "Creating jail $JAIL_NAME..."
+  sudo bastille create "$JAIL_NAME" 14.3-RELEASE "$JAIL_IP" bastille0
+  sudo bastille config "$JAIL_NAME" set depend "storage"
+  sudo bastille pkg "$JAIL_NAME" install -y nginx lego
 
-# Build nginx.conf (self-contained)
-TMP_NGINX_CONF="$(mktemp -t nginx.conf)"
-cat > "$TMP_NGINX_CONF" <<'EOF'
+  echo "Preparing filesystem..."
+  sudo bastille cmd "$JAIL_NAME" mkdir -p "$SITES_AVAILABLE" "$SITES_ENABLED" /var/log/nginx "$ACME_WEBROOT/.well-known/acme-challenge"
+  sudo bastille cmd "$JAIL_NAME" chown -R www:www "$ACME_WEBROOT"
+  sudo bastille cmd "$JAIL_NAME" chmod -R 755 "$ACME_WEBROOT"
+
+  # Build nginx.conf (self-contained)
+  TMP_NGINX_CONF="$(mktemp -t nginx.conf)"
+  cat > "$TMP_NGINX_CONF" <<'EOF'
 user www;
 worker_processes auto;
 error_log /var/log/nginx/error.log warn;
@@ -98,30 +164,70 @@ http {
     include /usr/local/etc/nginx/sites-enabled/*;
 }
 EOF
-sudo bastille cp "$JAIL_NAME" "$TMP_NGINX_CONF" "$NGINX_CONF_DIR/nginx.conf"
+  sudo bastille cp "$JAIL_NAME" "$TMP_NGINX_CONF" "$NGINX_CONF_DIR/nginx.conf"
 
-# Default "catch-all" server (kept minimal; unmatched names closed with 444)
-TMP_DEFAULT_CONF="$(mktemp -t default.conf)"
-cat > "$TMP_DEFAULT_CONF" <<'EOF'
+  # Default "catch-all" server (kept minimal; unmatched names closed with 444)
+  TMP_DEFAULT_CONF="$(mktemp -t default.conf)"
+  cat > "$TMP_DEFAULT_CONF" <<'EOF'
 server {
     listen 80 default_server;
     server_name _;
     return 444;
 }
 EOF
-sudo bastille cp "$JAIL_NAME" "$TMP_DEFAULT_CONF" "$SITES_AVAILABLE/000-default.conf"
-sudo bastille cmd "$JAIL_NAME" ln -sf "$SITES_AVAILABLE/000-default.conf" "$SITES_ENABLED/000-default.conf"
+  sudo bastille cp "$JAIL_NAME" "$TMP_DEFAULT_CONF" "$SITES_AVAILABLE/000-default.conf"
+  sudo bastille cmd "$JAIL_NAME" ln -sf "$SITES_AVAILABLE/000-default.conf" "$SITES_ENABLED/000-default.conf"
+
+  echo "Testing nginx configuration..."
+  sudo bastille cmd "$JAIL_NAME" nginx -t
+
+  echo "Starting nginx (HTTP only)..."
+  sudo bastille sysrc "$JAIL_NAME" nginx_enable=YES
+  sudo bastille service "$JAIL_NAME" nginx start
+else
+  echo "Jail $JAIL_NAME already exists, skipping initial setup..."
+fi
+
+# Helper function to check if domain is in a list
+is_in_list() {
+  needle="$1"
+  haystack="$2"
+  for item in $haystack; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
+
+# Helper function to get backend for a proxy domain
+get_backend() {
+  domain="$1"
+  for mapping in $PROXY_BACKENDS; do
+    d="${mapping%%=*}"
+    b="${mapping#*=}"
+    if [ "$d" = "$domain" ]; then
+      echo "$b"
+      return 0
+    fi
+  done
+  return 1
+}
 
 # Per-domain setup (HTTP first)
 echo "Configuring domains (HTTP, ACME-ready)..."
 for domain in $DOMAINS; do
   echo "  - $domain"
-  # Create site storage mount point in jail and host source path
   sudo bastille cmd "$JAIL_NAME" mkdir -p "$ACME_WEBROOT/$domain"
-  HOST_SRC="/usr/local/bastille/jails/storage/root/site-storage/$domain"
-  sudo mkdir -p "$HOST_SRC"
-  # Mount read-only site content into jail
-  sudo bastille mount "$JAIL_NAME" "$HOST_SRC" "$ACME_WEBROOT/$domain" nullfs ro 0 0 || true
+
+  # Only mount storage for static domains
+  if is_in_list "$domain" "$STATIC_DOMAINS"; then
+    echo "    (static site - mounting storage)"
+    HOST_SRC="/usr/local/bastille/jails/storage/root/site-storage/$domain"
+    sudo mkdir -p "$HOST_SRC"
+    # Mount read-only site content into jail
+    sudo bastille mount "$JAIL_NAME" "$HOST_SRC" "$ACME_WEBROOT/$domain" nullfs ro 0 0 || true
+  elif is_in_list "$domain" "$PROXY_DOMAINS"; then
+    echo "    (reverse proxy)"
+  fi
 
   # HTTP-only server: serve ACME, redirect everything else to HTTPS
   TMP_HTTP="$(mktemp -t ${domain}.http.conf)"
@@ -156,9 +262,11 @@ done
 echo "Testing nginx configuration..."
 sudo bastille cmd "$JAIL_NAME" nginx -t
 
-echo "Starting nginx (HTTP only)..."
-sudo bastille sysrc "$JAIL_NAME" nginx_enable=YES
-sudo bastille service "$JAIL_NAME" nginx start
+# Reload nginx if already running (jail existed), otherwise it was started in the setup block above
+if [ -d "/usr/local/bastille/jails/$JAIL_NAME/root/var/run" ] && sudo bastille cmd "$JAIL_NAME" pgrep -q nginx; then
+  echo "Reloading nginx configuration..."
+  sudo bastille service "$JAIL_NAME" nginx reload
+fi
 
 # Issue certificates per domain (one cert per name)
 OK_DOMAINS=""
@@ -167,13 +275,14 @@ FAILED_DOMAINS=""
 echo "Requesting Let's Encrypt certificates (webroot mode)..."
 for domain in $DOMAINS; do
   echo "  - Issuing for $domain ..."
-  if sudo bastille cmd "$JAIL_NAME" lego --email="$EMAIL" \
-      --accept-tos \
-      --http \
-      --http.webroot="$ACME_WEBROOT" \
-      --path="$LEGO_PATH" \
-      -d "$domain" \
-      run; then
+  # Build lego command with optional --server flag
+  LEGO_CMD="lego --email=\"$EMAIL\" --accept-tos --http --http.webroot=\"$ACME_WEBROOT\" --path=\"$LEGO_PATH\""
+  if [ -n "$LEGO_SERVER" ]; then
+    LEGO_CMD="$LEGO_CMD --server=\"$LEGO_SERVER\""
+  fi
+  LEGO_CMD="$LEGO_CMD -d \"$domain\" run"
+
+  if sudo bastille cmd "$JAIL_NAME" sh -c "$LEGO_CMD"; then
     OK_DOMAINS="$OK_DOMAINS $domain"
   else
     echo "    ERROR: Issuance failed for $domain" >&2
@@ -192,7 +301,11 @@ echo "Enabling HTTPS for issued domains..."
 for domain in $OK_DOMAINS; do
   [ -n "$domain" ] || continue
   TMP_HTTPS="$(mktemp -t ${domain}.https.conf)"
-  cat > "$TMP_HTTPS" <<'EOF'
+
+  # Generate different configs based on domain type
+  if is_in_list "$domain" "$STATIC_DOMAINS"; then
+    # Static site configuration
+    cat > "$TMP_HTTPS" <<'EOF'
 server {
     listen 443 ssl http2;
     server_name __DOMAIN_NAME__;
@@ -238,7 +351,57 @@ server {
     }
 }
 EOF
-  sed -e "s/__DOMAIN_NAME__/$domain/g" "$TMP_HTTPS" > "${TMP_HTTPS}.out"
+  elif is_in_list "$domain" "$PROXY_DOMAINS"; then
+    # Reverse proxy configuration
+    BACKEND=$(get_backend "$domain")
+    cat > "$TMP_HTTPS" <<'EOF'
+server {
+    listen 443 ssl http2;
+    server_name __DOMAIN_NAME__;
+
+    ssl_certificate     /var/db/lego/certificates/__DOMAIN_NAME__.crt;
+    ssl_certificate_key /var/db/lego/certificates/__DOMAIN_NAME__.key;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_prefer_server_ciphers on;
+
+    limit_req zone=general burst=20 nodelay;
+
+    access_log /var/log/nginx/__DOMAIN_NAME__-access.log main;
+    error_log  /var/log/nginx/__DOMAIN_NAME__-error.log warn;
+
+    location / {
+        proxy_pass http://__BACKEND__;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # WebSocket support
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+
+        # Timeouts
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+    }
+}
+EOF
+    sed -e "s/__DOMAIN_NAME__/$domain/g" -e "s/__BACKEND__/$BACKEND/g" "$TMP_HTTPS" > "${TMP_HTTPS}.out"
+  else
+    echo "Warning: Domain $domain not found in static or proxy lists, skipping" >&2
+    rm -f "$TMP_HTTPS"
+    continue
+  fi
+
+  # For static domains, use standard substitution
+  if is_in_list "$domain" "$STATIC_DOMAINS"; then
+    sed -e "s/__DOMAIN_NAME__/$domain/g" "$TMP_HTTPS" > "${TMP_HTTPS}.out"
+  fi
+
   sudo bastille cp "$JAIL_NAME" "${TMP_HTTPS}.out" "$SITES_AVAILABLE/${domain}.https.conf"
   rm -f "$TMP_HTTPS" "${TMP_HTTPS}.out"
   sudo bastille cmd "$JAIL_NAME" ln -sf "$SITES_AVAILABLE/${domain}.https.conf" "$SITES_ENABLED/${domain}.https.conf"
@@ -253,6 +416,15 @@ sudo bastille service "$JAIL_NAME" nginx reload
 if [ -n "$OK_DOMAINS" ]; then
   echo "Installing renewal script and cron..."
   DOMAINS_LINE="$(echo "$OK_DOMAINS" | awk '{$1=$1};1')" # trim
+
+  # Build the lego renew command with optional --server flag
+  LEGO_RENEW_BASE="/usr/local/bin/lego --email=\"\$EMAIL\" --http --http.webroot=\"\$ACME_WEBROOT\" --path=\"\$LEGO_PATH\""
+  if [ -n "$LEGO_SERVER" ]; then
+    LEGO_RENEW_CMD="$LEGO_RENEW_BASE --server=\"$LEGO_SERVER\" -d \"\$d\" renew --days 30"
+  else
+    LEGO_RENEW_CMD="$LEGO_RENEW_BASE -d \"\$d\" renew --days 30"
+  fi
+
   sudo bastille cmd "$JAIL_NAME" sh -c "cat > /usr/local/sbin/renew-certs.sh <<'EOSH'
 #!/bin/sh
 set -eu
@@ -262,7 +434,7 @@ LEGO_PATH=\"$LEGO_PATH\"
 DOMAINS=\"$DOMAINS_LINE\"
 RC=0
 for d in \$DOMAINS; do
-  /usr/local/bin/lego --email=\"\$EMAIL\" --http --http.webroot=\"\$ACME_WEBROOT\" --path=\"\$LEGO_PATH\" -d \"\$d\" renew --days 30 || RC=1
+  $LEGO_RENEW_CMD || RC=1
 done
 # Always try to reload; if any renewed, nginx picks them up
 /usr/sbin/service nginx reload || true
