@@ -5,22 +5,21 @@
 # - Then enables HTTPS server blocks and reloads nginx.
 # - Installs a cron-driven renewal script inside the jail.
 #
-# Usage: setup-nginx-jail.sh <jail_name> <jail_ip> [--staging] [--static domain1 domain2] [--proxy domain:backend ...]
-# Example: setup-nginx-jail.sh webserver 10.1.1.6 --static foo.com bar.com --proxy ci.example.com:10.1.1.2:8010
-# Example (staging): setup-nginx-jail.sh webserver 10.1.1.6 --staging --proxy ci.tiltowait.dev:10.1.1.2:8010
+# Usage: setup-nginx-jail.sh [--staging] [--static domain1 domain2] [--proxy domain:backend ...]
+# Example: setup-nginx-jail.sh --static foo.com bar.com --proxy ci.example.com:10.1.1.2:8010
+# Example (staging): setup-nginx-jail.sh --staging --proxy ci.tiltowait.dev:10.1.1.2:8010
 
 # Exit if any command fails
 # Exit if try to use an unset var
 set -eu
 
-if [ $# -lt 3 ]; then
-  echo "Usage: $0 <jail_name> <jail_ip> [--staging] [--static domain1 ...] [--proxy domain:backend ...]"
+if [ $# -lt 2 ]; then
+  echo "Usage: $0 [--staging] [--static domain1 ...] [--proxy domain:backend ...]"
   exit 1
 fi
 
-JAIL_NAME="$1"
-JAIL_IP="$2"
-shift 2
+JAIL_NAME="nginx"
+JAIL_IP="10.1.1.5"
 
 # Parse --static, --proxy, and --staging arguments
 STATIC_DOMAINS=""
