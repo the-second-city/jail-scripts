@@ -447,7 +447,10 @@ echo '0 3 * * * /usr/local/sbin/renew-certs.sh' | crontab -
   echo ""
   echo "✓ Done! Jail $JAIL_NAME created."
   echo "Issued and enabled HTTPS for:$OK_DOMAINS"
-  [ -n "$FAILED_DOMAINS" ] && echo "Failed (HTTP only):$FAILED_DOMAINS"
+  if [ -n "$FAILED_DOMAINS" ]; then
+    echo "Failed (HTTP only):$FAILED_DOMAINS"
+    exit 1
+  fi
 else
   echo ""
   echo "No certificates were issued. HTTP remains active for ACME. Please check logs and retry." >&2
