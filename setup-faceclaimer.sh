@@ -21,5 +21,15 @@ sudo bastille mount "$JAIL_NAME" "$STORAGE_BASE/site-storage/$DOMAIN" /images nu
 sudo bastille cmd "$JAIL_NAME" mkdir -p bin
 sudo bastille mount "$JAIL_NAME" "$STORAGE_BASE/build-artifacts" /root/bin nullfs rw 0 0
 
-echo "Running faceclaimer ..."
-sudo bastille cmd "$JAIL_NAME" env GIN_MODE=release /root/bin/faceclaimer --base-url "https://$DOMAIN" --images-dir /images
+echo "Installing faceclaimer service ..."
+TMPFILE=$(mktemp)
+trap "rm -f $TMPFILE" EXIT
+
+sudo bastille cmd "$JAIL_NAME" mkdir -p /usr/local/etc/rc.d
+sed "s|__BASE_URL__|https://$DOMAIN|g" faceclaimer.rc.template > "$TMPFILE"
+sudo bastille cp "$JAIL_NAME" "$TMPFILE" /usr/local/etc/rc.d/faceclaimer
+sudo bastille cmd "$JAIL_NAME" chmod 755 /usr/local/etc/rc.d/faceclaimer
+
+echo "Enabling and starting faceclaimer service ..."
+sudo bastille sysrc "$JAIL_NAME" faceclaimer_enable=YES
+sudo bastille service "$JAIL_NAME" faceclaimer start

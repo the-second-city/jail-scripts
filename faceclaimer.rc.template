@@ -1,0 +1,25 @@
+#!/bin/sh
+
+# PROVIDE: faceclaimer
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="faceclaimer"
+rcvar="faceclaimer_enable"
+
+load_rc_config $name
+
+: ${faceclaimer_enable:="NO"}
+: ${faceclaimer_user:="root"}
+: ${faceclaimer_base_url:="__BASE_URL__"}
+: ${faceclaimer_images_dir:="/images"}
+: ${faceclaimer_bin:="/root/bin/faceclaimer"}
+: ${faceclaimer_log:="/var/log/faceclaimer.log"}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -r -t ${name} -o ${faceclaimer_log} /usr/bin/env GIN_MODE=release ${faceclaimer_bin} --base-url ${faceclaimer_base_url} --images-dir ${faceclaimer_images_dir}"
+
+run_rc_command "$1"
